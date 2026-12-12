@@ -6,7 +6,7 @@ now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 today = now.strftime("%Y-%m-%d")
 rnd = random.Random("slot-" + os.environ.get("STUDIO_KEY", "")[:8] + today)  # private, different every day
 while True:
-    plan = sorted(rnd.sample(range(5, 21), 6))
+    plan = sorted(rnd.sample(range(5, 21), 2))
     if all(b - a >= 2 for a, b in zip(plan, plan[1:])):
         break
 pub = json.load(open("published.json")) if os.path.exists("published.json") else []

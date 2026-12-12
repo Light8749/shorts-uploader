@@ -170,6 +170,28 @@ def promote(ch):
     return old
 
 
+def rollback(ev, rows):
+    """Undo the last promoted change if the videos made with it score 10% below what came before."""
+    w = ev.get("watch")
+    if not w:
+        return
+    new = [sc for _, s, sc, _ in rows if s["meta"].get("cfg_version") == w["version"] and s["meta"].get("arm") == "A"]
+    if len(new) < MIN_PER_ARM:
+        return
+    ev["watch"] = None
+    if statistics.mean(new) >= w["baseline"] * 0.9:
+        return
+    pr, cfg = jl("eps/_prompts.json", None), jl("eps/_config.json", {})
+    for e in reversed(w["edits"]):
+        pr["prompts"][e["key"]] = pr["prompts"][e["key"]].replace(e["new"], e["old"], 1)
+    cfg.update(settings=w["settings"], version=w["version"] + 1)
+    json.dump(pr, open("eps/_prompts.json", "w"), indent=1, ensure_ascii=False)
+    json.dump(cfg, open("eps/_config.json", "w"), indent=1)
+    ev["challenger"] = None
+    ev["history"].append({"id": "rollback", "hypothesis": "last promoted change", "result": "rolled back"})
+    print("last change rolled back")
+
+
 # ---------------------------------------------------------------- thinking
 RESEARCH = """Research (use Google Search): what is currently working for short-form vertical history and true-crime
 storytelling videos on YouTube Shorts? Focus on hook styles, title styles, pacing, length, narrative formats and visual
@@ -423,6 +445,7 @@ def main():
     week = {"date": now().strftime("%Y-%m-%d"), "n": len(rows), "mean": mean, "variety": var,
             "avp": round(statistics.mean(r[3]["avp"] for r in rows), 1)}
 
+    rollback(ev, rows)
     settled = settle(ev, rows)
     if settled:
         ev["history"].append(dict(settled, date=week["date"]))
@@ -430,6 +453,8 @@ def main():
         if settled["result"] == "promoted":
             old = promote(ev["challenger"])
             ev["history"][-1]["previous"] = old        # one-step rollback record
+            ev["watch"] = {"version": old["version"] + 1, "baseline": settled["mean_a"], "settings": old["settings"],
+                           "edits": ev["challenger"].get("prompt_edits", [])}
             ev["challenger"] = None
         elif settled["result"] == "rejected":
             ev["challenger"] = None

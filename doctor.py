@@ -140,13 +140,13 @@ def health():
     today = datetime.datetime.now(datetime.UTC).replace(tzinfo=None).strftime("%Y-%m-%d")
     if not q:
         problems.append("nothing is waiting to be published")
-    if sum(1 for p in pub if p.get("at", "").startswith(today)) < 3:
-        problems.append("fewer than 3 posts today")
+    if sum(1 for p in pub if p.get("at", "").startswith(today)) < 1:
+        problems.append("no posts today")
     runs = json.loads(sh("gh", "run", "list", "-w", "build.yml", "-L", "8", "--json", "conclusion,createdAt") or "[]")
     good = [x["createdAt"] for x in runs if x.get("conclusion") == "success"]
-    cutoff = (datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - datetime.timedelta(hours=13)).strftime("%Y-%m-%dT%H:%M")
+    cutoff = (datetime.datetime.now(datetime.UTC).replace(tzinfo=None) - datetime.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M")
     if not good or max(good) < cutoff:
-        problems.append("no successful build in 13 hours")
+        problems.append("no successful build in 24 hours")
     for p in problems:
         print("health:", p)
     print("health ok" if not problems else "health: needs a look")

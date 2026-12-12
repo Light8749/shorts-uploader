@@ -1,7 +1,7 @@
 name: build
 on:
   schedule:
-    - cron: "7 1,5,9,13,17,21 * * *"   # six builds a day; remove if you already trigger builds from outside
+    - cron: "7 3,13 * * *"   # two builds a day; remove if you already trigger builds from outside
   workflow_dispatch: {}
 permissions:
   contents: write

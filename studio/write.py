@@ -229,6 +229,10 @@ def main():
     extra = CRIME_RULES.format(role=ROLE, hook=HOOK) if MODE == "crime" else ""
     extra += ("\n\nFORMAT FOR THIS EPISODE: " + FORMAT_PICK["text"]) if FORMAT_PICK["text"] else ""
     extra += LEN_NOTE
+    if os.path.exists("eps/_lessons.json"):
+        rules = json.load(open("eps/_lessons.json")).get("rules", [])
+        if rules:
+            extra += "\n\nLESSONS FROM PAST VIDEOS (never at the cost of accuracy):\n" + "\n".join("- " + r for r in rules)
     drafts = []
     for attempt in range(4):
         if len(drafts) >= 2:
