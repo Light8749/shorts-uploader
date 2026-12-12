@@ -236,10 +236,10 @@ mass-produced content.
 
 FACTS: {facts}
 
-BEST SCRIPTS:
+BEST PERFORMING VIDEOS (title | views | average view % | length | script if we have it):
 {top}
 
-WORST SCRIPTS:
+WORST PERFORMING VIDEOS:
 {bottom}
 
 Write a plain-text report, under 450 words: (1) the single most likely reason views are low, judged from the numbers
@@ -249,41 +249,162 @@ posting pattern, template sameness; if view percentage is low, the problem is th
 one concrete; (4) anything that cannot be known from this data. Be honest about uncertainty."""
 
 
-def facts(rows, vids):
-    import re as _re
-    hour = {v["vid"]: v["hour"] for v in vids}
-    views = sorted(r[3]["views"] for r in rows)
-    out = {"videos": len(rows), "median_views": views[len(views) // 2], "max_views": views[-1], "min_views": views[0],
-           "mean_view_percentage": round(statistics.mean(r[3]["avp"] for r in rows), 1),
-           "mean_view_seconds": round(statistics.mean(r[3]["avd"] for r in rows), 1),
-           "variety_score": variety([r[1]["meta"] for r in rows]),
-           "by_mode": breakdown(rows, "mode"), "by_style": breakdown(rows, "style")}
-    ws = sorted(r[1]["meta"].get("words", 0) for r in rows)
-    if ws and ws[-1] > ws[0]:
-        t = ws[len(ws) // 2]
-        a_ = [r[2] for r in rows if r[1]["meta"].get("words", 0) <= t]
-        b_ = [r[2] for r in rows if r[1]["meta"].get("words", 0) > t]
-        if a_ and b_:
-            out["score_shorter_half"], out["score_longer_half"] = round(statistics.mean(a_), 3), round(statistics.mean(b_), 3)
-    out["title_chars_mean"] = round(statistics.mean(len(r[1].get("yt_title", "")) for r in rows), 1)
-    out["questions_in_titles_pct"] = round(100 * sum("?" in r[1].get("yt_title", "") for r in rows) / len(rows))
-    out["digits_in_titles_pct"] = round(100 * sum(bool(_re.search(r"\d", r[1].get("yt_title", ""))) for r in rows) / len(rows))
-    h = {}
-    for r in rows:
-        h.setdefault(hour.get(r[3].get("vid", ""), -1), []).append(r[3]["views"])
-    out["median_views_by_utc_hour"] = {str(k): sorted(v)[len(v) // 2] for k, v in sorted(h.items()) if k >= 0}
-    return out
-
-
 def short(s, n=900):
     t = " ".join(l["t"] for l in s.get("lines", []))
     return f"[{s['meta']['mode']}/{s['meta']['format']}/{s['meta']['style']}] {t[:n]}"
 
 
+# ---------------------------------------------------------------- backfill: start from YouTube, not from our files
+def yget(url, tok):
+    return json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"}), timeout=60))
+
+
+def iso_secs(d):
+    import re as _re
+    m = _re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", d or "")
+    return (int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)) if m else None
+
+
+def channel_rows(tok):
+    """Every video YouTube has stats for (top 200 by views): {video_id: {views, minutes, avd, avp}}."""
+    if os.environ.get("EVOLVE_CHANNEL_FILE"):  # offline testing
+        return json.load(open(os.environ["EVOLVE_CHANNEL_FILE"]))
+    base = {"ids": "channel==MINE", "startDate": "2020-01-01", "endDate": now().strftime("%Y-%m-%d"),
+            "dimensions": "video", "sort": "-views", "maxResults": 200}
+    for metrics in ("views,estimatedMinutesWatched,averageViewDuration,averageViewPercentage",
+                    "views,estimatedMinutesWatched,averageViewDuration"):
+        try:
+            d = yget("https://youtubeanalytics.googleapis.com/v2/reports?" + urllib.parse.urlencode(dict(base, metrics=metrics)), tok)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                sys.exit("analytics permission missing: re-authorise YT_REFRESH with the yt-analytics.readonly scope")
+            if e.code != 400:
+                raise
+    else:
+        sys.exit("analytics query rejected")
+    cols, out = [c["name"] for c in d["columnHeaders"]], {}
+    for r in d.get("rows") or []:
+        x = dict(zip(cols, r))
+        out[x["video"]] = {"views": x.get("views", 0), "minutes": x.get("estimatedMinutesWatched", 0),
+                           "avd": x.get("averageViewDuration", 0), "avp": x.get("averageViewPercentage")}
+    return out
+
+
+def video_details(tok, ids):
+    """title / publish time / length from the Data API (needs the youtube.readonly scope; optional)."""
+    out = {}
+    for i in range(0, len(ids), 50):
+        try:
+            d = yget("https://www.googleapis.com/youtube/v3/videos?" + urllib.parse.urlencode(
+                {"part": "snippet,contentDetails", "id": ",".join(ids[i:i + 50])}), tok)
+        except urllib.error.HTTPError as e:
+            print(f"titles unavailable (HTTP {e.code}); add the youtube.readonly scope to see them")
+            return out
+        for it in d.get("items", []):
+            out[it["id"]] = {"title": it["snippet"].get("title", ""), "published": it["snippet"].get("publishedAt", ""),
+                             "dur": iso_secs(it["contentDetails"].get("duration"))}
+    return out
+
+
+def med(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else None
+
+
+def backfill_report(pub):
+    offline = bool(os.environ.get("EVOLVE_CHANNEL_FILE"))
+    tok = None if offline else access_token()
+    rows = channel_rows(tok)
+    print(f"videos with stats on YouTube: {len(rows)}")
+    if not rows:
+        return
+    det = {k: v for k, v in (video_details(tok, list(rows)) if not offline else {k: x for k, x in rows.items() if "title" in x}).items()}
+    known = {(p.get("vid") or (p.get("url") or "").rstrip("/").split("/")[-1]): p for p in pub}
+    tm, recs = title_map(), []
+    for vid, x in rows.items():
+        d, p = det.get(vid, {}), known.get(vid, {})
+        pubd = d.get("published") or p.get("at") or ""
+        try:
+            pd = datetime.datetime.fromisoformat(pubd.replace("Z", "")).replace(tzinfo=None)
+        except Exception:
+            pd = None
+        if pd and now() - pd < datetime.timedelta(days=2):
+            continue
+        title = d.get("title") or p.get("title") or ""
+        dur = d.get("dur") or x.get("dur")
+        avp = x.get("avp")
+        if avp is None and dur:
+            avp = min(100.0, 100.0 * x["avd"] / dur)
+        ep = p.get("ep") or tm.get(title)
+        recs.append({"vid": vid, "views": x["views"], "avd": x["avd"], "avp": avp, "dur": dur, "title": title, "pd": pd,
+                     "ep": ep, "spec": (episodes([ep]) or [(0, None)])[0][1] if ep else None})
+    if not recs:
+        return
+    views = [r["views"] for r in recs]
+    f = {"videos": len(recs), "total_views": sum(views), "median_views": med(views), "mean_views": round(sum(views) / len(views)),
+         "max_views": max(views), "pct_under_100_views": round(100 * sum(v < 100 for v in views) / len(views)),
+         "titles_known": sum(bool(r["title"]) for r in recs), "matched_to_our_scripts": sum(bool(r["spec"]) for r in recs)}
+    avps = [r["avp"] for r in recs if r["avp"] is not None]
+    if avps:
+        f["mean_view_percentage"] = round(statistics.mean(avps), 1)
+    f["mean_view_seconds"] = round(statistics.mean(r["avd"] for r in recs), 1)
+    durs = [r["dur"] for r in recs if r["dur"]]
+    if durs:
+        f["median_video_seconds"] = med(durs)
+        b = {}
+        for r in recs:
+            if r["dur"]:
+                b.setdefault("<30s" if r["dur"] < 30 else "30-45s" if r["dur"] < 45 else "45-60s" if r["dur"] < 60 else "60s+", []).append(r)
+        f["by_length"] = {k: {"n": len(v), "median_views": med([r["views"] for r in v])} for k, v in sorted(b.items())}
+    dated = sorted((r for r in recs if r["pd"] and now() - r["pd"] > datetime.timedelta(days=7)), key=lambda r: r["pd"])
+    if len(dated) >= 9:
+        t = len(dated) // 3
+        f["median_views_oldest_third"], f["median_views_middle_third"], f["median_views_newest_third"] = (
+            med([r["views"] for r in dated[:t]]), med([r["views"] for r in dated[t:2 * t]]), med([r["views"] for r in dated[2 * t:]]))
+        f["first_post"], f["last_post"] = dated[0]["pd"].strftime("%Y-%m-%d"), dated[-1]["pd"].strftime("%Y-%m-%d")
+    hrs = {}
+    for r in recs:
+        if r["pd"]:
+            hrs.setdefault(r["pd"].hour, []).append(r["views"])
+    f["median_views_by_utc_hour"] = {str(k): med(v) for k, v in sorted(hrs.items()) if len(v) >= 2}
+    tt = [r["title"] for r in recs if r["title"]]
+    if tt:
+        f["title_chars_mean"] = round(statistics.mean(len(t) for t in tt), 1)
+        f["questions_in_titles_pct"] = round(100 * sum("?" in t for t in tt) / len(tt))
+        f["digits_in_titles_pct"] = round(100 * sum(any(c.isdigit() for c in t) for t in tt) / len(tt))
+    joined = [r["spec"]["meta"] for r in recs if r["spec"]]
+    if len(joined) >= 2:
+        f["variety_score_matched"] = variety(joined)
+        f["by_mode_median_views"] = {m: med([r["views"] for r in recs if r["spec"] and r["spec"]["meta"].get("mode") == m])
+                                     for m in {x.get("mode") for x in joined}}
+    rk = sorted(recs, key=lambda r: r["views"])
+    q = max(2, len(rk) // 4)
+    if avps:
+        f["mean_view_pct_top_quarter"] = round(statistics.mean(r["avp"] for r in rk[-q:] if r["avp"] is not None), 1)
+        f["mean_view_pct_bottom_quarter"] = round(statistics.mean(r["avp"] for r in rk[:q] if r["avp"] is not None), 1)
+    line = lambda r: (f'"{r["title"] or "(title unavailable)"}" | views {r["views"]} | view% {round(r["avp"]) if r["avp"] is not None else "?"}'
+                      f' | {r["dur"] or "?"}s' + (" | script: " + short(r["spec"], 400) if r["spec"] else ""))
+    print("backfill facts:", json.dumps({k: f[k] for k in ("videos", "median_views", "total_views") if k in f}))
+    try:
+        text = gemini.ask([{"text": DIAGNOSE.format(facts=json.dumps(f, indent=1), top="\n".join(line(r) for r in rk[-q:]),
+                                                     bottom="\n".join(line(r) for r in rk[:q]))}], search=True, temperature=0.3)
+    except Exception:
+        text = "(diagnosis model unavailable)"
+    open(REPORT, "w").write("FACTS\n" + json.dumps(f, indent=1) + "\n\nDIAGNOSIS\n" + text + "\n")
+    print("report written (encrypted artifact)")
+
+
 def main():
     ev = jl("eps/_evolve.json", {"history": [], "challenger": None})
     pub = jl("../published.json", [])
+    if BACKFILL:
+        backfill_report(pub)
     vids = mature_videos(pub)
+    tm = title_map()
+    print(f"mode: {'backfill' if BACKFILL else 'weekly'}; published entries: {len(pub)}; "
+          f"with a video link: {sum(1 for p in pub if p.get('vid') or p.get('url'))}; scripts on file: {len(tm)}; "
+          f"entries matching a script: {sum(1 for p in pub if p.get('ep') or p.get('title') in tm)}")
     print(f"mature videos: {len(vids)}")
     if len(vids) < 8:
         print("not enough mature videos yet; nothing changed")
@@ -300,22 +421,6 @@ def main():
     mean, var = round(statistics.mean(scs), 3), variety([r[1]["meta"] for r in rows])
     week = {"date": now().strftime("%Y-%m-%d"), "n": len(rows), "mean": mean, "variety": var,
             "avp": round(statistics.mean(r[3]["avp"] for r in rows), 1)}
-
-    if BACKFILL:
-        ranked0 = sorted(rows, key=lambda r: r[2])
-        q0 = max(2, len(ranked0) // 4)
-        fx = facts(rows, vids)
-        print("backfill facts:", json.dumps({k: fx[k] for k in ("videos", "median_views", "mean_view_percentage", "variety_score")}))
-        line = lambda r: short(r[1], 500) + f" | views {r[3]['views']} avp {round(r[3]['avp'])}"
-        try:
-            text = gemini.ask([{"text": DIAGNOSE.format(facts=json.dumps(fx, indent=1),
-                                                         top="\n".join(line(r) for r in ranked0[-q0:]),
-                                                         bottom="\n".join(line(r) for r in ranked0[:q0]))}],
-                              search=True, temperature=0.3)
-        except Exception:
-            text = "(diagnosis model unavailable)"
-        open(REPORT, "w").write("FACTS\n" + json.dumps(fx, indent=1) + "\n\nDIAGNOSIS\n" + text + "\n")
-        print("report written (encrypted artifact)")
 
     settled = settle(ev, rows)
     if settled:
