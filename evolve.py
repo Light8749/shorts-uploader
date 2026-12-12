@@ -16,6 +16,8 @@ WIN_MARGIN = 0.05        # challenger must beat champion by 5% (relative)
 MAX_WAIT_WEEKS = 3       # a challenger that never gets enough data is dropped
 MATURE = (7, 14)         # days old
 UTC = datetime.timezone.utc
+BACKFILL = os.environ.get("EVOLVE_BACKFILL") == "1"   # one-off: judge the whole history and write a diagnosis report
+REPORT = os.environ.get("EVOLVE_REPORT", "../report.txt")
 
 
 def now():
@@ -61,25 +63,47 @@ def score(st):
     return 0.65 * min(1.0, st["avp"] / 100.0) + 0.35 * min(1.0, math.log10(st["views"] + 1) / 4.0)
 
 
+def title_map():
+    """yt_title -> episode id, so videos posted before episode ids were stored can still be joined to their scripts."""
+    out = {}
+    for f in os.listdir("eps"):
+        if f.startswith("_") or f == "kelsey.json" or not f.endswith(".json"):
+            continue
+        t = (jl(f"eps/{f}", {}) or {}).get("yt_title")
+        if t:
+            out[t] = f[:-5]
+    return out
+
+
 def mature_videos(pub):
-    lo, hi = (now() - datetime.timedelta(days=MATURE[1]), now() - datetime.timedelta(days=MATURE[0]))
-    out = []
+    if BACKFILL:   # everything older than 2 days, newest 120
+        lo, hi = now() - datetime.timedelta(days=400), now() - datetime.timedelta(days=2)
+    else:
+        lo, hi = now() - datetime.timedelta(days=MATURE[1]), now() - datetime.timedelta(days=MATURE[0])
+    tm, out = title_map(), []
     for p in pub:
         try:
             at = datetime.datetime.fromisoformat(p["at"])
         except Exception:
             continue
-        if lo <= at <= hi and p.get("ep") and p.get("vid"):
-            out.append({"ep": p["ep"], "vid": p["vid"], "day": at.strftime("%Y-%m-%d")})
-    return out
+        vid = p.get("vid") or (p.get("url") or "").rstrip("/").split("/")[-1]
+        ep = p.get("ep") or tm.get(p.get("title"))
+        if lo <= at <= hi and ep and vid:
+            out.append({"ep": ep, "vid": vid, "day": at.strftime("%Y-%m-%d"), "hour": at.hour, "title": p.get("title", "")})
+    return out[-120:] if BACKFILL else out
 
 
 def episodes(ids):
     rows = []
     for e in ids:
         s = jl(f"eps/{e}.json", None)
-        if s and s.get("meta"):
-            rows.append((e, s))
+        if not s:
+            continue
+        if not s.get("meta"):   # episode made before the tuning system: fill in what the old pipeline always did
+            w = sum(len(l.get("t", "").split()) for l in s.get("lines", []))
+            s["meta"] = {"n": -1, "mode": s.get("mode", "people"), "arm": "A", "challenger": "", "style": "painted",
+                         "format": "story", "voice": "Charon", "hook": "", "band": [140, 185], "words": w}
+        rows.append((e, s))
     return rows
 
 
@@ -205,6 +229,52 @@ PROPOSAL:
 Reply JSON only: {{"ok": true or false, "reason": "short"}}"""
 
 
+DIAGNOSE = """You are a YouTube Shorts growth analyst. An automated history / true-crime channel is getting low views and the
+owner wants to know why. Below are measured facts (YouTube Analytics, every video at least 2 days old), then the best and
+worst scripts. Use Google Search for what YouTube currently says about Shorts distribution and about repetitive or
+mass-produced content.
+
+FACTS: {facts}
+
+BEST SCRIPTS:
+{top}
+
+WORST SCRIPTS:
+{bottom}
+
+Write a plain-text report, under 450 words: (1) the single most likely reason views are low, judged from the numbers
+(if average view percentage is decent but views are tiny, the problem is distribution or packaging: titles, topics,
+posting pattern, template sameness; if view percentage is low, the problem is the content itself: hook, pacing, length);
+(2) two or three supporting observations from the facts; (3) the five most valuable changes, most important first, each
+one concrete; (4) anything that cannot be known from this data. Be honest about uncertainty."""
+
+
+def facts(rows, vids):
+    import re as _re
+    hour = {v["vid"]: v["hour"] for v in vids}
+    views = sorted(r[3]["views"] for r in rows)
+    out = {"videos": len(rows), "median_views": views[len(views) // 2], "max_views": views[-1], "min_views": views[0],
+           "mean_view_percentage": round(statistics.mean(r[3]["avp"] for r in rows), 1),
+           "mean_view_seconds": round(statistics.mean(r[3]["avd"] for r in rows), 1),
+           "variety_score": variety([r[1]["meta"] for r in rows]),
+           "by_mode": breakdown(rows, "mode"), "by_style": breakdown(rows, "style")}
+    ws = sorted(r[1]["meta"].get("words", 0) for r in rows)
+    if ws and ws[-1] > ws[0]:
+        t = ws[len(ws) // 2]
+        a_ = [r[2] for r in rows if r[1]["meta"].get("words", 0) <= t]
+        b_ = [r[2] for r in rows if r[1]["meta"].get("words", 0) > t]
+        if a_ and b_:
+            out["score_shorter_half"], out["score_longer_half"] = round(statistics.mean(a_), 3), round(statistics.mean(b_), 3)
+    out["title_chars_mean"] = round(statistics.mean(len(r[1].get("yt_title", "")) for r in rows), 1)
+    out["questions_in_titles_pct"] = round(100 * sum("?" in r[1].get("yt_title", "") for r in rows) / len(rows))
+    out["digits_in_titles_pct"] = round(100 * sum(bool(_re.search(r"\d", r[1].get("yt_title", ""))) for r in rows) / len(rows))
+    h = {}
+    for r in rows:
+        h.setdefault(hour.get(r[3].get("vid", ""), -1), []).append(r[3]["views"])
+    out["median_views_by_utc_hour"] = {str(k): sorted(v)[len(v) // 2] for k, v in sorted(h.items()) if k >= 0}
+    return out
+
+
 def short(s, n=900):
     t = " ".join(l["t"] for l in s.get("lines", []))
     return f"[{s['meta']['mode']}/{s['meta']['format']}/{s['meta']['style']}] {t[:n]}"
@@ -220,7 +290,8 @@ def main():
         return 0
     stats = fetch_stats(vids)
     eps = dict(episodes([v["ep"] for v in vids]))
-    rows = [(v["ep"], eps[v["ep"]], score(stats[v["vid"]]), stats[v["vid"]]) for v in vids if v["vid"] in stats and v["ep"] in eps]
+    rows = [(v["ep"], eps[v["ep"]], score(stats[v["vid"]]), dict(stats[v["vid"]], vid=v["vid"])) for v in vids
+            if v["vid"] in stats and v["ep"] in eps]
     print(f"scored videos: {len(rows)}")
     if len(rows) < 8:
         print("not enough data; nothing changed")
@@ -229,6 +300,22 @@ def main():
     mean, var = round(statistics.mean(scs), 3), variety([r[1]["meta"] for r in rows])
     week = {"date": now().strftime("%Y-%m-%d"), "n": len(rows), "mean": mean, "variety": var,
             "avp": round(statistics.mean(r[3]["avp"] for r in rows), 1)}
+
+    if BACKFILL:
+        ranked0 = sorted(rows, key=lambda r: r[2])
+        q0 = max(2, len(ranked0) // 4)
+        fx = facts(rows, vids)
+        print("backfill facts:", json.dumps({k: fx[k] for k in ("videos", "median_views", "mean_view_percentage", "variety_score")}))
+        line = lambda r: short(r[1], 500) + f" | views {r[3]['views']} avp {round(r[3]['avp'])}"
+        try:
+            text = gemini.ask([{"text": DIAGNOSE.format(facts=json.dumps(fx, indent=1),
+                                                         top="\n".join(line(r) for r in ranked0[-q0:]),
+                                                         bottom="\n".join(line(r) for r in ranked0[:q0]))}],
+                              search=True, temperature=0.3)
+        except Exception:
+            text = "(diagnosis model unavailable)"
+        open(REPORT, "w").write("FACTS\n" + json.dumps(fx, indent=1) + "\n\nDIAGNOSIS\n" + text + "\n")
+        print("report written (encrypted artifact)")
 
     settled = settle(ev, rows)
     if settled:
