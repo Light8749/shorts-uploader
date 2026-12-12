@@ -50,7 +50,7 @@ def main():
     tok = evolve.access_token()
     all_ = uploads(tok)
     pub = evolve.jl("../published.json", [])
-    mine = {p.get("vid") for p in pub}
+    mine = {p.get("vid") or p.get("url", "").rstrip("/").split("/")[-1] for p in pub}
     new = [v for v in all_ if v["id"] in mine]
     lessons = evolve.jl("eps/_lessons.json", {})
     lines = [f"videos on channel: {len(all_)}"]
