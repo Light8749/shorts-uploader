@@ -1,0 +1,23 @@
+name: checkup
+on:
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  checkup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      STUDIO_KEY: ${{ secrets.STUDIO_KEY }}
+      GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+      YT_CLIENT: ${{ secrets.YT_CLIENT }}
+      YT_REFRESH: ${{ secrets.YT_REFRESH }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python vault.py unlock
+      - run: python checkup.py
+      - run: python vault.py enc report.txt report.bin
+      - uses: actions/upload-artifact@v4
+        with: { name: checkup, path: report.bin, retention-days: 7 }
