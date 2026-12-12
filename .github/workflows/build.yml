@@ -1,5 +1,7 @@
 name: build
 on:
+  schedule:
+    - cron: "7 1,5,9,13,17,21 * * *"   # six builds a day; remove if you already trigger builds from outside
   workflow_dispatch: {}
 permissions:
   contents: write
@@ -67,7 +69,7 @@ jobs:
           import json
           up = json.load(open("studio/out/$EP/upload.json"))[0]
           q = json.load(open("queue.json"))
-          q.append({"asset": "$ID", "title": up["title"], "desc": up["desc"], "tags": up["tags"]})
+          q.append({"asset": "$ID", "title": up["title"], "desc": up["desc"], "tags": up["tags"], "ep": "$EP"})
           json.dump(q, open("queue.json", "w"), indent=1)
           PY
           python vault.py lock

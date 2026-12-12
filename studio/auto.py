@@ -1,13 +1,8 @@
 # Cloud episode builder (GitHub Actions). One spec file per episode: eps/<ep>.json (written by write.py)
 #   python3 auto.py paint <ep>     paint pictures with Cloudflare FLUX.2, check each with Gemini, repaint failures
 #   python3 auto.py finish <ep>    voice, scene plan, sound, render, compress -> out/<ep>/<Comp>_Short.mp4 + upload.json
-import json, os, subprocess, sys, time, glob, shutil
+import json, os, subprocess, sys, time, glob, shutil, zlib
 import paint_cf, check
-
-FFMPEG = shutil.which("ffmpeg")
-if not FFMPEG:
-    import imageio_ffmpeg
-    FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 os.chdir(ROOT)
@@ -35,7 +30,7 @@ def paint(ep):
     card = f"{o}/_card.png"  # character card: plain background, used only as the face reference
     if s.get("char") and not os.path.exists(card):
         paint_cf.paint(s["char"] + ", head and shoulders portrait facing the viewer, plain light beige background, "
-                       "character design sheet. " + paint_cf.STYLE, card, 4242, 640, 640)
+                       "character design sheet. " + (s.get("style_text") or paint_cf.STYLE), card, 4242, 640, 640)
     for p in s["paintings"]:
         out = f"{o}/{p['id']}.png"
         if os.path.exists(out):
@@ -43,10 +38,10 @@ def paint(ep):
         prompt = p["p"].replace("$C", s.get("char", ""))
         n = neg + (", person, people, man, woman, face" if p.get("nopeople") else "") + (", " + p["neg"] if p.get("neg") else "")
         if p.get("nopeople"):
-            prompt += ". " + paint_cf.BG_STYLE
+            prompt += ". " + (s.get("bg_text") or paint_cf.BG_STYLE)
         else:
-            prompt += ". " + paint_cf.STYLE
-        seed = p.get("seed", abs(hash(ep + p["id"])) % 100000)
+            prompt += ". " + (s.get("style_text") or paint_cf.STYLE)
+        seed = p.get("seed", zlib.crc32((ep + p["id"]).encode()) % 100000)  # hash() is randomised per run; crc32 is stable
         for attempt in range(2):  # one repaint at most (free daily painting allowance)
             ref = card if ("$C" in p["p"] and os.path.exists(card)) else None
             paint_cf.paint(prompt, out, seed + attempt * 7919, ref=ref)
@@ -54,6 +49,10 @@ def paint(ep):
             print(p["id"], "ok" if ok else "repaint", flush=True)
             if ok:
                 break
+    if check.SKIPPED > (0 if s.get("mode") == "crime" else len(s["paintings"]) // 3):
+        open("out/skip", "w").write("1")  # picture checker was down: don't ship unchecked art
+        print("picture checker unavailable; skipping this slot")
+        return
     sheet(ep)
 
 
@@ -85,7 +84,8 @@ def finish(ep):
     for i, l in enumerate(s["lines"]):
         lines.append({"id": f"L{i:02d}", "who": "NARRATOR", "speed": l.get("speed", 1.08), "text": l.get("say", l["t"]), "gap": l.get("gap", 0.3)})
     json.dump({"lead": 0.4, "gap": 0.25, "tail": 0.8, "lines": lines}, open(f"{src}/dialogue.json", "w"), indent=1)
-    vr = subprocess.run([PY, "-I", "audio/voices.py", src], capture_output=True, text=True)  # no TMPDIR: breaks espeak
+    vr = subprocess.run([PY, "-I", "audio/voices.py", src], capture_output=True, text=True,
+                        env=dict(os.environ, GEM_VOICE=s.get("voice") or "Charon"))  # no TMPDIR: breaks espeak
     if vr.returncode:
         sys.exit("FAILED voice: " + vr.stderr[-500:])
     tm = json.load(open(f"{src}/timing.json"))
@@ -143,7 +143,7 @@ def finish(ep):
         sys.exit("tsc: " + tsc.stdout[-800:])
     run(["node", "rendermp4.mjs", comp, f"out/{ep}/video_only.mp4"])
     final = f"out/{ep}/{comp}_Short.mp4"
-    run([FFMPEG, "-y", "-loglevel", "error", "-i", f"out/{ep}/video_only.mp4", "-i", f"public/{ep}/mix.wav", "-map", "0:v:0", "-map", "1:a:0",
+    run(["ffmpeg", "-y", "-loglevel", "error", "-i", f"out/{ep}/video_only.mp4", "-i", f"public/{ep}/mix.wav", "-map", "0:v:0", "-map", "1:a:0",
          "-c:v", "libx264", "-crf", "28", "-preset", "slow", "-c:a", "aac", "-b:a", "96k", "-shortest", "-movflags", "+faststart", final])
     # QA frames: one per picture change
     from PIL import Image
@@ -151,7 +151,7 @@ def finish(ep):
     for b in plan:
         t = b[1] + 1.2
         fn = f"out/tmp/qa_{len(qa):02d}.jpg"
-        subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", str(t), "-i", final, "-frames:v", "1", "-vf", "scale=140:-1", fn], env=NODE_ENV)
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-ss", str(t), "-i", final, "-frames:v", "1", "-vf", "scale=140:-1", fn], env=NODE_ENV)
         if os.path.exists(fn):
             qa.append(fn)
     if qa:
