@@ -386,6 +386,7 @@ def backfill_report(pub):
     line = lambda r: (f'"{r["title"] or "(title unavailable)"}" | views {r["views"]} | view% {round(r["avp"]) if r["avp"] is not None else "?"}'
                       f' | {r["dur"] or "?"}s' + (" | script: " + short(r["spec"], 400) if r["spec"] else ""))
     print("backfill facts:", json.dumps({k: f[k] for k in ("videos", "median_views", "total_views") if k in f}))
+    print("all facts:", json.dumps(f))
     try:
         text = gemini.ask([{"text": DIAGNOSE.format(facts=json.dumps(f, indent=1), top="\n".join(line(r) for r in rk[-q:]),
                                                      bottom="\n".join(line(r) for r in rk[:q]))}], search=True, temperature=0.3)
