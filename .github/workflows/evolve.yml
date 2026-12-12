@@ -1,0 +1,37 @@
+name: evolve
+on:
+  schedule:
+    - cron: "40 22 * * 0"      # Sunday night
+  workflow_dispatch: {}
+permissions:
+  contents: write
+concurrency:
+  group: studio              # same group as build/publish: they all rewrite vault.enc, so they must not overlap
+  cancel-in-progress: false
+jobs:
+  evolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      STUDIO_KEY: ${{ secrets.STUDIO_KEY }}
+      GEMINI_KEY: ${{ secrets.GEMINI_KEY }}
+      YT_CLIENT: ${{ secrets.YT_CLIENT }}
+      YT_REFRESH: ${{ secrets.YT_REFRESH }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: unlock
+        run: python vault.py unlock
+      - name: evolve
+        run: python evolve.py
+      - name: save
+        if: success()
+        run: |
+          python vault.py lock
+          git config user.name "bot"; git config user.email "bot@users.noreply.github.com"
+          git add vault.enc
+          git diff --cached --quiet || git commit -qm "update"
+          for i in 1 2 3; do git pull -q --rebase --autostash && git push -q && break; sleep 5; done
+          git status -sb | head -1 | grep -qv ahead

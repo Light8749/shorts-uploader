@@ -2,6 +2,7 @@
 #   python3 write.py            -> prints the new episode id (also appends it to done.json)
 import html, json, os, re, sys, urllib.parse, urllib.request
 import gemini
+import tune
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 os.chdir(ROOT)
@@ -44,6 +45,8 @@ def wiki(title):
 
 
 PR = json.load(open("eps/_prompts.json"))
+N = len(DONE)  # episode number; also decides the A/B arm
+CFG, ARM, CHALLENGER, CFG_VER = tune.setup(PR["prompts"], N)  # arm B applies the challenger's prompt edits in place
 TOPIC = PR["prompts"]["TOPIC"]
 
 WRITE = PR["prompts"]["WRITE"]
@@ -51,11 +54,16 @@ STORY = PR["prompts"]["STORY"]
 CRITIC = PR["prompts"]["CRITIC"]
 GOLD = PR["gold"]
 CRIME_TOPIC, CRIME_RULES, CRIME_CRITIC = (PR["prompts"][k] for k in ("CRIME_TOPIC", "CRIME_RULES", "CRIME_CRITIC"))
-MODE = os.environ.get("MODE") or ("crime" if len(DONE) % 2 == 0 else "people")  # alternate: half the episodes are POV crime-scene cases
-ROLES = ["a young detective sergeant", "the police chemist", "a newspaper reporter", "a juror", "the museum guard",
-         "a fingerprint clerk", "a curious bystander"]
-HOOKS = ["date + ordinary act + impossible result", "a challenge to the viewer (\"You have one clue.\")",
-         "object first (open on the single piece of evidence)", "\"you've never heard of her/him, but...\""]
+MODE = os.environ.get("MODE") or tune.mode_for(N, CFG["crime_ratio"])  # default 50/50, tunable
+ROLES, HOOKS = CFG["roles"], CFG["hooks"]
+# Variety is guaranteed by code, not left to the model: each option is the least-used among recent episodes.
+HIST = tune.recent_meta()
+STYLE_PICK = tune.pick(CFG["styles"], "style", HIST)
+FORMAT_PICK = tune.pick(CFG["formats"], "format", HIST)
+VOICE_PICK = tune.pick(CFG["voices"], "voice", HIST)
+BAND = tune.pick(CFG["length_bands"], "band", HIST)
+LEN_NOTE = (f"\n\nLENGTH OVERRIDE (replaces any earlier word-count target): the narration must total between "
+            f"{BAND[0]} and {BAND[1]} words.")
 BAD_CATS = ("living people", "child", "rape", "sexual", "lynch", "massacre", "terror", "mutilat")
 
 
@@ -109,8 +117,8 @@ def lint(s):
     if re.search(r"\bloop", L[-1], re.I):
         out.append("the last line mentions looping; make it an unfinished thought that line 1 completes")
     n = sum(len(t.split()) for t in L)
-    if not 135 <= n <= 190:
-        out.append(f"total is {n} words; must be 140-185")
+    if not BAND[0] - 5 <= n <= BAND[1] + 5:
+        out.append(f"total is {n} words; must be {BAND[0]}-{BAND[1]}")
     return out
 
 
@@ -120,7 +128,7 @@ def critic(s, facts):
         probs = lint(s)
         r = gemini.ask([{"text": CRITIC.format(facts=facts, problems="\n".join("- " + p for p in probs) or "- none",
                                                 lines=json.dumps([l["t"] for l in s["lines"]], indent=1))
-                         + (CRIME_CRITIC if MODE == "crime" else "")}],
+                         + (CRIME_CRITIC if MODE == "crime" else "") + LEN_NOTE}],
                        json_out=True, temperature=0.5)
         r = r[0] if isinstance(r, list) and r else r
         sc = r.get("scores", {}) if isinstance(r, dict) else {}
@@ -217,7 +225,10 @@ def main():
     if isinstance(plan, list) and plan:
         plan = plan[0]
     import random
-    extra = CRIME_RULES.format(role=random.choice(ROLES), hook=random.choice(HOOKS)) if MODE == "crime" else ""
+    ROLE, HOOK = tune.pick(ROLES, "role", HIST, random), tune.pick(HOOKS, "hook", HIST, random)
+    extra = CRIME_RULES.format(role=ROLE, hook=HOOK) if MODE == "crime" else ""
+    extra += ("\n\nFORMAT FOR THIS EPISODE: " + FORMAT_PICK["text"]) if FORMAT_PICK["text"] else ""
+    extra += LEN_NOTE
     drafts = []
     for attempt in range(4):
         if len(drafts) >= 2:
@@ -247,6 +258,13 @@ def main():
     s["comp"] = "Ep" + secrets.token_hex(4).upper()
     s["trend"] = topic.get("trend", "")
     s["mode"] = MODE
+    s["voice"] = VOICE_PICK
+    s["style_name"] = STYLE_PICK["name"]
+    s["style_text"], s["bg_text"] = STYLE_PICK.get("style"), STYLE_PICK.get("bg")
+    s["meta"] = {"n": N, "mode": MODE, "arm": ARM, "challenger": CHALLENGER, "cfg_version": CFG_VER, "style": STYLE_PICK["name"],
+                 "format": FORMAT_PICK["name"], "voice": VOICE_PICK, "band": BAND, "person": topic["person"],
+                 "role": ROLE if MODE == "crime" else "", "hook": HOOK if MODE == "crime" else "",
+                 "words": sum(len(l["t"].split()) for l in s["lines"]), "lines": len(s["lines"])}
     if MODE == "crime":
         s["neg"] = s.get("neg", "") + ", corpse, dead body, blood, wound, gore, injury, weapon pointed, violence, noose"
         note = "Illustrated reconstruction from historical records; narration by AI voice."

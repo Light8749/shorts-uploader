@@ -9,11 +9,22 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "stu
 import gemini  # noqa: E402
 
 FILES = ["studio/write.py", "studio/auto.py", "studio/paint_cf.py", "studio/gemini.py", "studio/check.py",
-         "studio/audio/voices.py", "cloud_upload.py"]
+         "studio/audio/voices.py"]  # never cloud_upload.py or vault.py: they handle the YouTube token and the key
 MAX_FIXES_PER_DAY = 3
-HICCUPS = ["all painters failed", "RESOURCE_EXHAUSTED", "429", "503", "500 Internal", "timed out", "Timeout",
-           "Connection reset", "Temporary failure", "Remote end closed", "limit reached", "rate limit",
-           "could not write a valid spec", "no topic with a usable"]
+HICCUPS = [r"all painters failed", r"RESOURCE_EXHAUSTED", r"HTTP(?: Error)?[ :]+(?:429|500|502|503|504)\b",
+           r"[\w./@-]+ (?:429|500|502|503|504):", r"\b500 Internal", r"timed out", r"\bTimeout", r"Connection reset",
+           r"Temporary failure", r"Remote end closed", r"limit reached", r"rate limit",
+           r"could not write a valid spec", r"no topic with a usable"]
+HICCUP_RE = re.compile("|".join(f"(?:{h})" for h in HICCUPS), re.I)
+# An edit may not add anything that touches secrets, the network or the environment.
+RISKY_ADD = re.compile(r"os\.environ|getenv|https?://|\btok\b|token|secret|YT_|STUDIO_KEY|GEMINI_KEY|CF_|HF_|urlopen|"
+                       r"subprocess|\bexec\(|\beval\(|__import__|\bprint\s*\(.*\b(key|tok|env)", re.I)
+
+
+def risky(old, new):
+    """True if the edit ADDS text that could expose a secret or reach outside the pipeline."""
+    old_lines = {l.strip() for l in old.splitlines()}
+    return any(RISKY_ADD.search(l) for l in new.splitlines() if l.strip() not in old_lines)
 
 FIX = """You maintain a small Python pipeline that runs on GitHub Actions (Ubuntu, Python 3.12, Node 20, ffmpeg).
 The job "{wf}" just failed. Find the cause in the log and fix it with the SMALLEST possible code change.
@@ -59,7 +70,7 @@ def apply(cur, old, new):
 def repair(run_id, wf):
     log = sh("gh", "run", "view", run_id, "--log-failed")
     log = "\n".join(re.sub(r"^.*?Z ", "", l) for l in log.splitlines() if "##[group]" not in l)[-6000:]
-    if any(h.lower() in log.lower() for h in HICCUPS):
+    if HICCUP_RE.search(log):
         print("passing hiccup; the next scheduled run will retry")
         return 0
     if fixes_today() >= MAX_FIXES_PER_DAY:
@@ -81,7 +92,7 @@ def repair(run_id, wf):
     backup, done = {}, 0
     for e in r.get("edits", []):
         f, old, new = e.get("file"), e.get("old", ""), e.get("new", "")
-        if f not in FILES or not old or old == new:
+        if f not in FILES or not old or old == new or risky(old, new):
             continue
         txt = backup.get(f) or open(f).read()
         backup.setdefault(f, txt)

@@ -2,7 +2,7 @@
 import datetime, json, os, random, subprocess, sys, urllib.error, urllib.parse, urllib.request
 import vault
 
-now = datetime.datetime.utcnow()
+now = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
 today = now.strftime("%Y-%m-%d")
 rnd = random.Random("slot-" + os.environ.get("STUDIO_KEY", "")[:8] + today)  # private, different every day
 while True:
@@ -48,10 +48,15 @@ except urllib.error.HTTPError as e:
     if "uploadLimitExceeded" in body or "quota" in body.lower():
         print("limit reached, retry later"); sys.exit(0)
     sys.exit(f"publish failed: HTTP {e.code}")
-os.remove("v.mp4")
-subprocess.run(["gh", "release", "delete-asset", "data", asset, "-y"], check=True, capture_output=True)
+# Record the upload FIRST: if anything below fails, the next run must not post this video again.
 queue.pop(0)
 json.dump(queue, open("queue.json", "w"), indent=1)
-pub.append({"title": item["title"], "url": f"https://youtube.com/shorts/{vid}", "at": now.isoformat(timespec="minutes")})
+pub.append({"title": item["title"], "url": f"https://youtube.com/shorts/{vid}", "at": now.isoformat(timespec="minutes"),
+            "ep": item.get("ep", ""), "vid": vid})
 json.dump(pub, open("published.json", "w"), indent=1)
 print(f"published 1 ({len(queue)} left)")
+try:
+    os.remove("v.mp4")
+    subprocess.run(["gh", "release", "delete-asset", "data", asset, "-y"], check=True, capture_output=True)
+except Exception:
+    print("cleanup skipped")  # a leftover release asset is harmless; a second upload is not

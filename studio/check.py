@@ -1,6 +1,8 @@
 # Gemini looks at each painting and rejects obvious failures (writing, broken anatomy, wrong subject, modern items).
 import gemini
 
+SKIPPED = 0  # pictures that went out unchecked because Gemini was unavailable (auto.py decides what to do)
+
 ASK = """You are the art checker for a illustrated video. The picture was made for this description:
 "{desc}"
 {people}
@@ -16,5 +18,7 @@ def picture(path, desc, nopeople=False):
         r = gemini.ask([gemini.image_part(path), {"text": ASK.format(desc=desc, people=people)}], json_out=True, temperature=0.1,
                        models=["gemini-3.5-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"])
         return bool(r.get("ok", True)), r.get("reason", "")
-    except Exception as e:  # never block an episode because the checker is unavailable
+    except Exception as e:  # checker unavailable: let auto.py decide (it fails closed when too much went unchecked)
+        global SKIPPED
+        SKIPPED += 1
         return True, f"check skipped: {e}"
