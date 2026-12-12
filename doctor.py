@@ -1,6 +1,7 @@
 # Keeps the scheduled jobs healthy without a person.
 #   python doctor.py repair <run_id> <workflow>  - after a failed run: ignore passing hiccups, otherwise ask Gemini
-#                                                 for a small code fix, apply it, check it compiles, push, retry.
+#                                                 for a small code fix, check it compiles, and open a pull request.
+#                                                 Nothing reaches the main branch until the owner merges it.
 #   python doctor.py health                     - daily: fail (which emails the owner) if the pipeline looks stuck.
 # Exits 1 only when a person is needed; GitHub then emails the account owner. Logs stay generic (public repo).
 import datetime, json, os, py_compile, re, subprocess, sys
@@ -10,7 +11,6 @@ import gemini  # noqa: E402
 
 FILES = ["studio/write.py", "studio/auto.py", "studio/paint_cf.py", "studio/gemini.py", "studio/check.py",
          "studio/audio/voices.py"]  # never cloud_upload.py or vault.py: they handle the YouTube token and the key
-MAX_FIXES_PER_DAY = 3
 HICCUPS = [r"all painters failed", r"RESOURCE_EXHAUSTED", r"HTTP(?: Error)?[ :]+(?:429|500|502|503|504)\b",
            r"[\w./@-]+ (?:429|500|502|503|504):", r"\b500 Internal", r"timed out", r"\bTimeout", r"Connection reset",
            r"Temporary failure", r"Remote end closed", r"limit reached", r"rate limit",
@@ -47,9 +47,24 @@ def sh(*a):
     return subprocess.run(a, capture_output=True, text=True).stdout
 
 
-def fixes_today():
-    since = datetime.datetime.now(datetime.UTC).replace(tzinfo=None).strftime("%Y-%m-%dT00:00:00Z")
-    return len([l for l in sh("git", "log", f"--since={since}", "--format=%s").splitlines() if l == "fix"])
+def fix_waiting():
+    """True if an earlier proposed fix is still waiting for the owner's review."""
+    prs = json.loads(sh("gh", "pr", "list", "--state", "open", "--json", "headRefName") or "[]")
+    return any(p["headRefName"].startswith("doctor-fix-") for p in prs)
+
+
+def propose(run_id, files):
+    """Put the fix on its own branch and open a pull request. Never touches the main branch."""
+    branch = f"doctor-fix-{run_id}"
+    subprocess.run(["git", "checkout", "-q", "-b", branch], check=True)
+    subprocess.run(["git", "add", *files], check=True)
+    subprocess.run(["git", "commit", "-qm", "proposed fix"], check=True)
+    subprocess.run(["git", "push", "-q", "-u", "origin", branch], check=True)
+    r = subprocess.run(["gh", "pr", "create", "--head", branch, "--title", "Proposed fix: needs your review", "--body",
+                        f"A scheduled job failed (run {run_id}). Check the changed lines, then merge to accept "
+                        "or close to reject. Nothing changes until you merge."], capture_output=True, text=True)
+    print("fix proposed; waiting for your review" if r.returncode == 0
+          else f"branch {branch} pushed but the pull request could not be opened; check the Actions settings")
 
 
 def apply(cur, old, new):
@@ -73,8 +88,8 @@ def repair(run_id, wf):
     if HICCUP_RE.search(log):
         print("passing hiccup; the next scheduled run will retry")
         return 0
-    if fixes_today() >= MAX_FIXES_PER_DAY:
-        print("too many repairs today; a person should look")
+    if fix_waiting():
+        print("a proposed fix is already waiting for your review")
         return 1
     files = "\n\n".join(f"=== {f} ===\n{open(f).read()}" for f in FILES)
     try:
@@ -112,15 +127,8 @@ def repair(run_id, wf):
             open(f, "w").write(txt)
         print("no safe fix found; a person should look")
         return 1
-    subprocess.run(["git", "add", *backup.keys()], check=True)
-    subprocess.run(["git", "commit", "-qm", "fix"], check=True)
-    subprocess.run(["git", "pull", "-q", "--rebase"], check=True)
-    subprocess.run(["git", "push", "-q"], check=True)
-    print(f"patched {done} place(s)")
-    if wf == "build":
-        subprocess.run(["gh", "workflow", "run", "build.yml"], check=True)
-        print("build restarted")
-    return 0
+    propose(run_id, list(backup))
+    return 1  # a failed doctor run makes GitHub email the owner
 
 
 def health():

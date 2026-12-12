@@ -8,7 +8,8 @@ on:
   workflow_dispatch: {}
 permissions:
   contents: write
-  actions: write
+  actions: read
+  pull-requests: write
 concurrency:
   group: doctor
   cancel-in-progress: false
